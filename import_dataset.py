@@ -143,6 +143,12 @@ def main() -> None:
     args = ap.parse_args()
     if not args.folder and not args.csv:
         ap.error("give a dataset folder or --csv FILE")
+    if args.csv and not os.path.isfile(args.csv):
+        sys.exit(f"File not found: {args.csv}\nCheck the path (keep it in quotes).")
+    if args.folder and not args.csv and not os.path.isdir(args.folder):
+        sys.exit(f"Folder not found: {args.folder}\n"
+                 "Check the path (keep it in quotes). It must be the folder that holds A, B, C ... "
+                 "If the dataset is still a .zip file, extract it first.")
 
     os.makedirs(os.path.dirname(os.path.abspath(args.samples)), exist_ok=True)
     backup(args.samples)
