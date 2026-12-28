@@ -36,13 +36,19 @@ def put(img, text, y, scale=0.8, color=(255, 255, 255), thick=2):
     cv2.putText(img, text, (20, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
-def draw_hand(img, landmarks):
+def draw_hand(img, landmarks, color=(0, 140, 255)):
     h, w = img.shape[:2]
     pts = [(int(x * w), int(y * h)) for x, y, _ in landmarks]
     for a, b in se.HAND_CONNECTIONS:
-        cv2.line(img, pts[a], pts[b], (0, 140, 255), 2)
+        cv2.line(img, pts[a], pts[b], color, 2)
     for p in pts:
         cv2.circle(img, p, 4, (255, 255, 255), -1)
+
+
+def draw_hands(img, hands):
+    """Draw every hand: first (left) hand orange, second hand blue."""
+    for i, hand in enumerate(se.order_hands(hands)):
+        draw_hand(img, hand.landmarks, (0, 140, 255) if i == 0 else (255, 140, 40))
 
 
 def main() -> None:
@@ -87,11 +93,11 @@ def main() -> None:
                 continue
             frame = cv2.flip(frame, 1)                       # mirror, like the app
             hands = tracker.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            if hands:
-                draw_hand(frame, hands[0].landmarks)
+            draw_hands(frame, hands)
             put(frame, f"Make:  {sign}", 50, 1.4, (0, 165, 255), 3)
             put(frame, f"Try {done + 1} of {args.tries}   (sign {signs.index(sign) + 1} of {len(signs)})", 90)
-            put(frame, "Hand found" if hands else "No hand", 125, 0.7, (80, 210, 140) if hands else (90, 90, 240))
+            found = {0: "No hand", 1: "One hand found", 2: "Both hands found"}[min(len(hands), 2)]
+            put(frame, found, 125, 0.7, (80, 210, 140) if hands else (90, 90, 240))
             put(frame, "SPACE = record   S = skip sign   Q = quit", frame.shape[0] - 20, 0.6)
             cv2.imshow(WINDOW, frame)
             key = cv2.waitKey(1) & 0xFF
@@ -112,10 +118,12 @@ def main() -> None:
                 frame = cv2.flip(frame, 1)
                 hands = tracker.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 if hands:
-                    label, conf = model.predict(hands[0].landmarks)
+                    h, w = frame.shape[:2]
+                    # both hands in one array, true proportions: the same input the app uses
+                    label, conf = model.predict(se.aspect_correct(se.pack_observations(hands), w, h))
                     votes[label] += 1
                     confs.setdefault(label, []).append(conf)
-                    draw_hand(frame, hands[0].landmarks)
+                    draw_hands(frame, hands)
                 put(frame, f"Hold {sign} still...", 50, 1.2, (0, 165, 255), 3)
                 cv2.imshow(WINDOW, frame)
                 cv2.waitKey(1)

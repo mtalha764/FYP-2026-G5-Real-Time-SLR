@@ -330,41 +330,52 @@ class VideoWorker(QThread):
         if not hands:
             self.recognizer.smoother.reset()
             return info
-        hand = hands[0]
+        hands = se.order_hands(hands)                 # up to two hands, left of the picture first
         h, w = rgb.shape[:2]
-        shape = se.aspect_correct(hand.landmarks, w, h)  # true proportions for angle-based features
+        # both hands in one array, with true proportions for the angle-based features
+        shape = se.aspect_correct(se.pack_observations(hands), w, h)
         raw, conf = self.recognizer.classify(shape)
         label, stability, hold, committed = self.recognizer.smoother.update(raw, conf)
-        info.update(handedness=hand.handedness, hand_score=hand.score, raw_label=raw, confidence=conf,
+        info.update(hand_count=len(hands), handedness=" + ".join(hand.handedness for hand in hands),
+                    hand_score=min(hand.score for hand in hands), raw_label=raw, confidence=conf,
                     label=label, stability=stability, hold=hold, committed=committed,
                     landmarks=shape)
         self._draw(rgb, hands, label, conf, hold)
         return info
 
+    # skeleton colours: first hand orange, second hand blue, so the two are easy to tell apart
+    HAND_COLOURS = [((255, 190, 60), (255, 140, 0)), ((90, 200, 255), (40, 140, 255))]
+
     def _draw(self, rgb: np.ndarray, hands, label: str, conf: float, hold: float) -> None:
         h, w = rgb.shape[:2]
+        all_pts = []
         for idx, hand in enumerate(hands):
             pts = [(int(x * w), int(y * h)) for x, y, _ in hand.landmarks]
+            all_pts += pts
+            bone, joint = self.HAND_COLOURS[idx % len(self.HAND_COLOURS)]
             if self.show_skeleton:
                 for a, b in se.HAND_CONNECTIONS:
-                    cv2.line(rgb, pts[a], pts[b], (255, 190, 60), 3, cv2.LINE_AA)
+                    cv2.line(rgb, pts[a], pts[b], bone, 3, cv2.LINE_AA)
             if self.show_points:
                 for i, p in enumerate(pts):
-                    color = (255, 255, 255) if i in (4, 8, 12, 16, 20) else (255, 140, 0)
+                    color = (255, 255, 255) if i in (4, 8, 12, 16, 20) else joint
                     cv2.circle(rgb, p, 6, color, -1, cv2.LINE_AA)
                     cv2.circle(rgb, p, 7, (30, 30, 30), 1, cv2.LINE_AA)
-            if idx == 0:
-                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-                x1, y1 = max(0, min(xs) - 25), max(0, min(ys) - 25)
-                x2, y2 = min(w - 1, max(xs) + 25), min(h - 1, max(ys) + 25)
-                color = (76, 209, 138) if hold >= 1 else (240, 180, 41) if conf >= 0.5 else (240, 90, 90)
-                cv2.rectangle(rgb, (x1, y1), (x2, y2), color, 3, cv2.LINE_AA)
-                tag = f"{hand.handedness} | {label} {conf:.0%}"
-                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
-                cv2.rectangle(rgb, (x1, max(0, y1 - th - 14)), (x1 + tw + 12, y1), color, -1)
-                cv2.putText(rgb, tag, (x1 + 6, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
-                if 0 < hold < 1:  # hold-steady progress ring around the wrist
-                    cv2.ellipse(rgb, pts[0], (34, 34), -90, 0, int(360 * hold), (76, 209, 138), 5, cv2.LINE_AA)
+            if 0 < hold < 1:  # hold-steady progress ring around each wrist
+                cv2.ellipse(rgb, pts[0], (34, 34), -90, 0, int(360 * hold), (76, 209, 138), 5, cv2.LINE_AA)
+        if not all_pts:
+            return
+        # one box around everything that is signing (one hand or both)
+        xs, ys = [p[0] for p in all_pts], [p[1] for p in all_pts]
+        x1, y1 = max(0, min(xs) - 25), max(0, min(ys) - 25)
+        x2, y2 = min(w - 1, max(xs) + 25), min(h - 1, max(ys) + 25)
+        color = (76, 209, 138) if hold >= 1 else (240, 180, 41) if conf >= 0.5 else (240, 90, 90)
+        cv2.rectangle(rgb, (x1, y1), (x2, y2), color, 3, cv2.LINE_AA)
+        who = "Both hands" if len(hands) == 2 else hands[0].handedness
+        tag = f"{who} | {label} {conf:.0%}"
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+        cv2.rectangle(rgb, (x1, max(0, y1 - th - 14)), (x1 + tw + 12, y1), color, -1)
+        cv2.putText(rgb, tag, (x1 + 6, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 15, 15), 2, cv2.LINE_AA)
 
 
 class TrainWorker(QThread):
@@ -529,6 +540,7 @@ class MainWindow(QMainWindow):
         self.no_hand_since: Optional[float] = None
         self.auto_space_done = True
         self.capture_label: Optional[str] = None
+        self.capture_hands: Optional[int] = None  # 1 or 2: how many hands the sign being recorded uses
         self._new_signs: set = set()  # signs added in the Train tab that have no samples yet
         self.capture_left = 0
         self.capture_total = 0
@@ -834,7 +846,10 @@ class MainWindow(QMainWindow):
             f"each letter (at least {se.CustomClassifier.MIN_PER_LABEL} samples). 4. Press <i>Train model</i>. "
             "J and Z need movement, so they can't be recognised from single frames.<br>"
             "<b>Your own signs:</b> type a name such as STOP below and press <i>Add sign</i>, then record it "
-            "like a letter. Use one still hand pose per sign.<br>"
+            "like a letter. Use one still pose per sign.<br>"
+            "<b>Two-hand signs</b> (e.g. BOOK, MORE, HELP): keep <i>both</i> hands in view while recording. The app "
+            "sees how many hands are up when recording starts and only keeps frames with that many hands. "
+            "Letters stay one-hand: show only one hand when you record or sign them.<br>"
             "<b>Meaning:</b> give the selected sign the words it should type and say, e.g. "
             "<i>Stop, Ruko, Don't go</i>, and press <i>Save meaning</i>.")
         help_text.setWordWrap(True)
@@ -1033,8 +1048,9 @@ class MainWindow(QMainWindow):
             self.letter_caption.setText("Hold steady to type it")
         self.conf_bar.setValue(int(info["confidence"] * 100))
         self.hold_bar.setValue(int(info["hold"] * 100))
+        hands_word = "Hands" if info["hand_count"] == 2 else "Hand"
         self.hand_label.setText(
-            f"Hand: {info['handedness']} ({info['hand_score']:.0%})   •   Raw guess: {info['raw_label']}"
+            f"{hands_word}: {info['handedness']} ({info['hand_score']:.0%})   •   Raw guess: {info['raw_label']}"
             if has_hand else "Hand: –")
 
         # auto space
@@ -1066,11 +1082,22 @@ class MainWindow(QMainWindow):
 
         # recording training samples
         if self.capture_label and time.time() >= self.capture_start_at and info["landmarks"] is not None:
+            # The first frame decides whether this sign uses one hand or two. Frames where the other
+            # hand drops out (or a second hand wanders in) are skipped, so the samples of one sign
+            # never mix one-hand and two-hand shapes.
+            if self.capture_hands is None:
+                self.capture_hands = info["hand_count"]
+            hands_text = "both hands" if self.capture_hands == 2 else "one hand"
+            if info["hand_count"] != self.capture_hands:
+                self.capture_status.setText(
+                    f"Recording {self.capture_label} with {hands_text}: keep {hands_text} in view "
+                    f"({self.capture_total - self.capture_left}/{self.capture_total})")
+                return
             self.store.add(self.capture_label, info["landmarks"])
             self.capture_left -= 1
             done = self.capture_total - self.capture_left
             self.capture_bar.setValue(int(100 * done / self.capture_total))
-            self.capture_status.setText(f"Recording {self.capture_label}: {done}/{self.capture_total}")
+            self.capture_status.setText(f"Recording {self.capture_label} with {hands_text}: {done}/{self.capture_total}")
             if self.capture_left <= 0:
                 self._finish_capture()
 
@@ -1245,8 +1272,9 @@ class MainWindow(QMainWindow):
             return
         self._countdown_timer.stop()
         self.capture_label = self._pending_label
+        self.capture_hands = None   # set by the first frame recorded: 1 or 2 hands
         self.capture_start_at = time.time()
-        self.capture_status.setText(f"Recording {self.capture_label}: hold the sign, move it a little")
+        self.capture_status.setText(f"Recording {self.capture_label}: hold the sign (one or both hands), move it a little")
 
     def _finish_capture(self) -> None:
         label = self.capture_label
@@ -1304,6 +1332,7 @@ class MainWindow(QMainWindow):
 
     def refresh_counts(self) -> None:
         counts = self.store.counts()
+        by_hands = self.store.hand_counts()   # sign -> {1: samples with one hand, 2: with two hands}
         custom = self._custom_signs(counts)
         self._sync_label_combo(custom)
         labels = custom + list(se.TRAINABLE_LABELS)
@@ -1313,7 +1342,9 @@ class MainWindow(QMainWindow):
             meaning = self.meanings.get(label)
             says = meaning or ("(space)" if label == "SPACE" else "(deletes)" if label == "DELETE"
                                else label if len(label) == 1 else label.lower())
-            a, b, c = QTableWidgetItem(label), QTableWidgetItem(str(n)), QTableWidgetItem(says)
+            two = by_hands.get(label, {}).get(2, 0)
+            shown = f"{n}  (both hands)" if two and two == n else f"{n}  ({two} with both hands)" if two else str(n)
+            a, b, c = QTableWidgetItem(label), QTableWidgetItem(shown), QTableWidgetItem(says)
             color = QColor(GOOD) if n >= se.CustomClassifier.MIN_PER_LABEL else QColor("#8a8a99")
             for item in (a, b):
                 item.setForeground(color)
@@ -1348,6 +1379,8 @@ class MainWindow(QMainWindow):
         self._update_mode_label()
         self.refresh_counts()
         skipped = f" Skipped (too few samples): {', '.join(result['skipped'])}." if result["skipped"] else ""
+        two = result.get("two_hand_signs") or []
+        skipped += f"<br>Two-hand signs: {', '.join(two)}." if two else ""
         weakest = sorted(result["per_sign"].items(), key=lambda kv: kv[1])[:3]
         weak_text = ", ".join(f"{k} {v:.0%}" for k, v in weakest if v < 0.999)
         weak_text = f"<br>Weakest signs: {weak_text} (record more samples of these)." if weak_text else ""

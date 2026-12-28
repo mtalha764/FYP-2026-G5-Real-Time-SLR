@@ -13,12 +13,11 @@ import sys
 
 import cv2
 import mediapipe as mp
-import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
 from import_dataset import IMAGE_TYPES, sign_for_folder
-from sign_engine import CustomClassifier, ensure_hand_model
+from sign_engine import CustomClassifier, aspect_correct, ensure_hand_model, pack_mediapipe_result
 
 
 def pictures(root):
@@ -48,7 +47,7 @@ def main():
 
     landmarker = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=ensure_hand_model(print)),
-        running_mode=vision.RunningMode.IMAGE, num_hands=1, min_hand_detection_confidence=0.5))
+        running_mode=vision.RunningMode.IMAGE, num_hands=2, min_hand_detection_confidence=0.5))
 
     right = total = no_hand = 0
     wrong = []
@@ -65,7 +64,8 @@ def main():
             no_hand += 1
             print(f"{name:<22}{sign:<9}{'(no hand found)':<12}")
             continue
-        pts = np.array([[p.x, p.y, p.z] for p in result.hand_landmarks[0]], dtype=np.float32)
+        h, w = img.shape[:2]
+        pts = aspect_correct(pack_mediapipe_result(result), w, h)   # one or both hands, like the app
         guess, conf = model.predict(pts)
         total += 1
         ok = guess == sign

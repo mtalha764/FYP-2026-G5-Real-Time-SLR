@@ -11,3 +11,7 @@ models/custom_classifier.joblib
 dist/
 build/
 signers/
+# reference diff and Hugging Face download
+*.diff
+datasets/
+hf_samples.csv

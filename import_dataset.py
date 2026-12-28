@@ -34,10 +34,10 @@ import shutil
 import sys
 from collections import Counter
 
-import numpy as np
 
-from sign_engine import (SAMPLES_PATH, STATIC_LETTERS, CustomClassifier,
-                         SampleStore, clean_sign_name, ensure_hand_model)
+from sign_engine import (SAMPLES_PATH, STATIC_LETTERS, CustomClassifier, SampleStore,
+                         aspect_correct, clean_sign_name, ensure_hand_model, pack_mediapipe_result,
+                         parse_sample_row)
 
 IMAGE_TYPES = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 FOLDER_ALIASES = {"SPACE": "SPACE", "DEL": "DELETE", "DELETE": "DELETE"}
@@ -77,7 +77,7 @@ def import_images(root: str, store: SampleStore, max_per_sign: int, flip: bool, 
 
     landmarker = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=ensure_hand_model(print)),
-        running_mode=vision.RunningMode.IMAGE, num_hands=1,
+        running_mode=vision.RunningMode.IMAGE, num_hands=2,
         min_hand_detection_confidence=min_conf))
 
     added = Counter()
@@ -105,8 +105,9 @@ def import_images(root: str, store: SampleStore, max_per_sign: int, flip: bool, 
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             result = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
             if result.hand_landmarks:
-                pts = np.array([[p.x, p.y, p.z] for p in result.hand_landmarks[0]], dtype=np.float32)
-                store.add(sign, pts)
+                # one or both hands (a two-hand sign keeps both), with true proportions like the app
+                h, w = img.shape[:2]
+                store.add(sign, aspect_correct(pack_mediapipe_result(result), w, h))
                 added[sign] += 1
         print(f"  {sign:<12} {added[sign]:>4} samples  (hand found in {added[sign]} of {tried} pictures tried)")
     landmarker.close()
@@ -119,12 +120,13 @@ def import_csv(path: str, store: SampleStore, max_per_sign: int) -> Counter:
         reader = csv.reader(f)
         next(reader, None)
         for row in reader:
-            if len(row) != 64:
+            parsed = parse_sample_row(row)          # one-hand (64 columns) or two-hand (127 columns)
+            if parsed is None:
                 continue
-            sign, reason = sign_for_folder(row[0])
+            sign, reason = sign_for_folder(parsed[0])
             if sign is None or added[sign] >= max_per_sign:
                 continue
-            store.add(sign, np.array(row[1:], dtype=np.float32).reshape(21, 3))
+            store.add(sign, parsed[1])
             added[sign] += 1
     for sign, n in sorted(added.items()):
         print(f"  {sign:<12} {n:>4} samples")

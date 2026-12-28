@@ -3,11 +3,12 @@ Sign language recognition engine (no GUI code).
 Developed by Muhammad Talha.
 
 Pieces:
-    HandTracker        MediaPipe Hand Landmarker (21 points per hand, Tasks API)
+    HandTracker        MediaPipe Hand Landmarker (21 points per hand, up to 2 hands, Tasks API)
+    order_hands        Puts two hands in a fixed order (left of the picture first)
     hand_shape         Finger folds, thumb position, pinch and finger gap of a hand
     classify_rules     Built-in letters: the hand is compared with a template per letter
     CustomClassifier   Neural network (scikit-learn MLP) trained on YOUR hand
-    SampleStore        Recorded training samples (data/samples.csv)
+    SampleStore        Recorded training samples (data/samples.csv), one or two hands per row
     PredictionSmoother Fading scores + "hold steady" before a sign is typed
     SentenceBuilder    Builds the text (letters, word signs, space, delete)
     synthesize_hand    Simulated hand for demo mode and tests
@@ -133,7 +134,7 @@ class HandObservation:
 class HandTracker:
     """Thin wrapper around MediaPipe HandLandmarker in VIDEO mode."""
 
-    def __init__(self, num_hands: int = 1, min_detection: float = 0.6, min_tracking: float = 0.5,
+    def __init__(self, num_hands: int = 2, min_detection: float = 0.6, min_tracking: float = 0.5,
                  progress: Optional[Callable[[str], None]] = None):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions
@@ -174,6 +175,58 @@ class HandTracker:
             self._landmarker.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Two hands: fixed order and one array for both
+# ---------------------------------------------------------------------------
+MAX_HANDS = 2
+HAND_POINTS = 21
+
+
+def order_hands(hands: List["HandObservation"]) -> List["HandObservation"]:
+    """At most two hands, sorted by where the wrist is in the picture (left of the picture first).
+
+    The picture position is used instead of MediaPipe's Left/Right label because that label
+    can flicker from frame to frame; the position of two hands does not."""
+    return sorted(hands, key=lambda h: float(h.landmarks[WRIST][0]))[:MAX_HANDS]
+
+
+def pack_hands(hand_landmarks: List[np.ndarray]) -> np.ndarray:
+    """One (42, 3) array for up to two hands: rows 0-20 = first hand, rows 21-41 = second hand.
+    With one hand the second half is NaN. The hands must already be in order (order_hands)."""
+    out = np.full((MAX_HANDS * HAND_POINTS, 3), np.nan, np.float32)
+    for i, lm in enumerate(hand_landmarks[:MAX_HANDS]):
+        out[i * HAND_POINTS:(i + 1) * HAND_POINTS] = np.asarray(lm, np.float32).reshape(HAND_POINTS, 3)
+    return out
+
+
+def pack_observations(hands: List["HandObservation"]) -> np.ndarray:
+    """order_hands + pack_hands in one step."""
+    return pack_hands([h.landmarks for h in order_hands(hands)])
+
+
+def pack_mediapipe_result(result) -> Optional[np.ndarray]:
+    """Packed (42, 3) array from a MediaPipe HandLandmarker result (image mode), or None if no hand."""
+    hands = [np.array([[p.x, p.y, p.z] for p in lms], dtype=np.float32) for lms in result.hand_landmarks]
+    if not hands:
+        return None
+    hands.sort(key=lambda lm: float(lm[WRIST][0]))
+    return pack_hands(hands)
+
+
+def split_hands(landmarks: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """(first hand, second hand or None) from a (21, 3) one-hand array or a packed (42, 3) array."""
+    lm = np.asarray(landmarks, np.float32).reshape(-1, 3)
+    first = lm[:HAND_POINTS]
+    if len(lm) < 2 * HAND_POINTS:
+        return first, None
+    second = lm[HAND_POINTS:2 * HAND_POINTS]
+    return first, (None if np.isnan(second).any() else second)
+
+
+def hand_count(landmarks: np.ndarray) -> int:
+    return 1 + (split_hands(landmarks)[1] is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -288,8 +341,9 @@ def template_score(shape: Dict, template: Dict) -> float:
 
 
 def classify_rules(landmarks: np.ndarray) -> Tuple[str, float]:
-    """Compare the hand with every letter template and return the closest one."""
-    shape = hand_shape(landmarks)
+    """Compare the hand with every letter template and return the closest one.
+    The templates are one-hand letters, so with two hands only the first hand is used."""
+    shape = hand_shape(split_hands(landmarks)[0])
     ranked = sorted(((template_score(shape, t), name) for name, t in LETTER_TEMPLATES.items()), reverse=True)
     best_score, best = ranked[0]
     runner_up = ranked[1][0]
@@ -301,9 +355,14 @@ def classify_rules(landmarks: np.ndarray) -> Tuple[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# Feature vector for the trainable model (93 values)
+# Feature vectors for the trainable model
+#   version 2: one hand, 93 values               (models made before two-hand support)
+#   version 3: one or two hands, 194 values      (93 + 93 + 2 + 6)
 # ---------------------------------------------------------------------------
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
+HAND_FEATURES = 93
+RELATION_FEATURES = 6
+TWO_HAND_FEATURES = 2 * HAND_FEATURES + 2 + RELATION_FEATURES   # 194
 
 
 def extract_feature_vector(landmarks: np.ndarray) -> np.ndarray:
@@ -327,54 +386,127 @@ def extract_feature_vector(landmarks: np.ndarray) -> np.ndarray:
     return np.concatenate([positions, angles, tip_reach, thumb_gaps, axes]).astype(np.float32)
 
 
+def hand_relation(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """6 numbers describing where the second hand is compared with the first, in "palm sizes":
+    3  palm-centre offset (x, y, z)
+    1  distance between the palm centres
+    1  closest fingertip-to-fingertip distance (are the hands touching?)
+    1  size of the second palm compared with the first (one hand nearer the camera?)
+    """
+    size = 0.5 * (palm_size(first) + palm_size(second))
+    c1 = first[list(PALM_POINTS)].mean(axis=0)
+    c2 = second[list(PALM_POINTS)].mean(axis=0)
+    offset = (c2 - c1) / size
+    tips = [FINGER_CHAINS[f][3] for f in FINGER_CHAINS]
+    touch = min(float(np.linalg.norm(first[a] - second[b])) for a in tips for b in tips) / size
+    ratio = palm_size(second) / palm_size(first)
+    return np.array([*offset, float(np.linalg.norm(offset)), touch, ratio], np.float32)
+
+
+def extract_two_hand_features(landmarks: np.ndarray) -> np.ndarray:
+    """194 numbers for one OR two hands, so letters (one hand) and word signs (two hands)
+    go through the same model:
+      93  first hand   (extract_feature_vector)
+      93  second hand  (zeros when there is only one hand)
+       2  which hands are present (1/0, 1/0)
+       6  where the second hand is compared with the first (zeros with one hand)
+    """
+    first, second = split_hands(landmarks)
+    f1 = extract_feature_vector(first)
+    if second is None:
+        f2 = np.zeros(HAND_FEATURES, np.float32)
+        present = np.array([1.0, 0.0], np.float32)
+        rel = np.zeros(RELATION_FEATURES, np.float32)
+    else:
+        f2 = extract_feature_vector(second)
+        present = np.array([1.0, 1.0], np.float32)
+        rel = hand_relation(first, second)
+    return np.concatenate([f1, f2, present, rel]).astype(np.float32)
+
+
 def aspect_correct(landmarks: np.ndarray, width: int, height: int) -> np.ndarray:
     """MediaPipe gives x as a fraction of the frame width and y of the height, so on a
-    16:9 camera a hand looks stretched sideways. Rescale x to real proportions."""
-    lm = np.array(landmarks, dtype=np.float32).reshape(21, 3).copy()
+    16:9 camera a hand looks stretched sideways. Rescale x to real proportions.
+    Works for one hand (21, 3) or a packed pair (42, 3)."""
+    lm = np.array(landmarks, dtype=np.float32).reshape(-1, 3).copy()
     lm[:, 0] *= width / float(height)
     return lm
 
 
 def mirror_landmarks(landmarks: np.ndarray) -> np.ndarray:
-    """Turn a right hand into a left hand (used to double the training data)."""
-    flipped = np.array(landmarks, dtype=np.float32).reshape(21, 3).copy()
-    flipped[:, 0] = 1.0 - flipped[:, 0]
-    return flipped
+    """Mirror the picture: a right hand becomes a left hand (used to double the training data).
+    With two hands, they also swap places, so the first hand is still the one on the left."""
+    first, second = split_hands(landmarks)
+    flip = lambda lm: np.column_stack([1.0 - lm[:, 0], lm[:, 1], lm[:, 2]]).astype(np.float32)
+    if second is None:
+        out = flip(first)
+        return out if np.asarray(landmarks).reshape(-1, 3).shape[0] == HAND_POINTS else pack_hands([out])
+    return pack_hands([flip(second), flip(first)])
 
 
 # ---------------------------------------------------------------------------
 # Your own trained classifier
 # ---------------------------------------------------------------------------
+ONE_HAND_ROW = 1 + HAND_POINTS * 3            # label + 63 values  (the original format)
+TWO_HAND_ROW = 1 + MAX_HANDS * HAND_POINTS * 3  # label + 126 values (first hand, then second hand)
+
+
+def parse_sample_row(row: List[str]) -> Optional[Tuple[str, np.ndarray]]:
+    """(label, packed (42, 3) landmarks) from one CSV row of either format, or None if the row is broken."""
+    if len(row) not in (ONE_HAND_ROW, TWO_HAND_ROW):
+        return None
+    try:
+        values = np.array(row[1:], dtype=np.float32).reshape(-1, HAND_POINTS, 3)
+    except ValueError:
+        return None
+    return row[0], pack_hands(list(values))
+
+
 class SampleStore:
-    """Training samples: one CSV row per frame = label + 63 raw landmark values."""
+    """Training samples: one CSV row per frame.
+    One hand:  label + 63 raw landmark values  (same as before two-hand support, so old files still load)
+    Two hands: label + 126 values: the first hand (left of the picture), then the second hand."""
 
     def __init__(self, path: str = SAMPLES_PATH):
         self.path = path
         self._lock = threading.Lock()
 
     def add(self, label: str, landmarks: np.ndarray) -> None:
-        row = [label] + [f"{v:.5f}" for v in np.asarray(landmarks, dtype=np.float32).reshape(-1)]
+        first, second = split_hands(landmarks)
+        values = first.reshape(-1) if second is None else np.concatenate([first.reshape(-1), second.reshape(-1)])
+        row = [label] + [f"{v:.5f}" for v in values]
         with self._lock:
             new = not os.path.exists(self.path)
             with open(self.path, "a", newline="") as f:
                 w = csv.writer(f)
                 if new:
-                    w.writerow(["label"] + [f"{a}{i}" for i in range(21) for a in "xyz"])
+                    w.writerow(["label"] + [f"{a}{i}" for i in range(MAX_HANDS * HAND_POINTS) for a in "xyz"])
                 w.writerow(row)
 
     def load(self) -> Tuple[List[str], np.ndarray]:
+        """Labels and an (N, 42, 3) array; for one-hand samples rows 21-41 are NaN."""
         labels: List[str] = []
         rows: List[np.ndarray] = []
+        empty = np.zeros((0, MAX_HANDS * HAND_POINTS, 3), np.float32)
         if not os.path.exists(self.path):
-            return labels, np.zeros((0, 21, 3), np.float32)
+            return labels, empty
         with self._lock, open(self.path, newline="") as f:
             reader = csv.reader(f)
             next(reader, None)
             for r in reader:
-                if len(r) == 64:
-                    labels.append(r[0])
-                    rows.append(np.array(r[1:], dtype=np.float32).reshape(21, 3))
-        return labels, (np.stack(rows) if rows else np.zeros((0, 21, 3), np.float32))
+                parsed = parse_sample_row(r)
+                if parsed:
+                    labels.append(parsed[0])
+                    rows.append(parsed[1])
+        return labels, (np.stack(rows) if rows else empty)
+
+    def hand_counts(self) -> Dict[str, Counter]:
+        """For each sign: how many samples were recorded with 1 hand and with 2 hands."""
+        labels, lms = self.load()
+        out: Dict[str, Counter] = {}
+        for l, x in zip(labels, lms):
+            out.setdefault(l, Counter())[hand_count(x)] += 1
+        return out
 
     def counts(self) -> Counter:
         return Counter(self.load()[0])
@@ -417,11 +549,17 @@ class CustomClassifier:
         self.labels: List[str] = []
         self.accuracy: Optional[float] = None
         self.needs_retrain = False
+        self.features = FEATURE_VERSION   # feature version the loaded model was trained with
         self.load()
 
     @property
     def ready(self) -> bool:
         return self.model is not None
+
+    @property
+    def two_hand(self) -> bool:
+        """True if this model understands two-hand signs (trained after two-hand support was added)."""
+        return self.features >= 3
 
     def load(self) -> None:
         if not os.path.exists(self.path):
@@ -429,12 +567,22 @@ class CustomClassifier:
         try:
             import joblib
             data = joblib.load(self.path)
-            if data.get("features") != FEATURE_VERSION:
-                self.needs_retrain = True  # made by an older version of the app: train again
+            version = data.get("features")
+            if version not in (2, FEATURE_VERSION):
+                self.needs_retrain = True  # made by a much older version of the app: train again
                 return
             self.model, self.labels, self.accuracy = data["model"], data["labels"], data.get("accuracy")
+            self.features = version
+            # A version-2 model (one hand only) still works for letters; train again to add two-hand signs.
+            self.needs_retrain = version != FEATURE_VERSION
         except Exception:
             self.model = None
+
+    def features_for(self, landmarks: np.ndarray) -> np.ndarray:
+        """The feature vector this model expects (one hand for old models, one or two hands for new ones)."""
+        if self.features >= 3:
+            return extract_two_hand_features(landmarks)
+        return extract_feature_vector(split_hands(landmarks)[0])
 
     def train(self, labels: List[str], landmarks: np.ndarray) -> Dict:
         from sklearn.model_selection import train_test_split
@@ -456,8 +604,8 @@ class CustomClassifier:
         def features(indices):
             X, y = [], []
             for i in indices:
-                X.append(extract_feature_vector(landmarks[i])); y.append(labels[i])
-                X.append(extract_feature_vector(mirror_landmarks(landmarks[i]))); y.append(labels[i])
+                X.append(extract_two_hand_features(landmarks[i])); y.append(labels[i])
+                X.append(extract_two_hand_features(mirror_landmarks(landmarks[i]))); y.append(labels[i])
             return np.array(X), np.array(y)
 
         x_tr, y_tr = features(tr_idx)
@@ -475,16 +623,19 @@ class CustomClassifier:
         model.fit(X, y)  # final model uses all data
         joblib.dump({"model": model, "labels": usable, "accuracy": accuracy, "features": FEATURE_VERSION}, self.path)
         self.needs_retrain = False
+        self.features = FEATURE_VERSION
         self.model, self.labels, self.accuracy = model, usable, accuracy
         skipped = sorted(l for l, n in counts.items() if n < self.MIN_PER_LABEL)
+        two_hand_signs = sorted({labels[i] for i in keep if hand_count(landmarks[i]) == 2})
         result = {"accuracy": accuracy, "labels": usable, "skipped": skipped, "samples": len(keep),
-                  "per_sign": per_sign}
+                  "per_sign": per_sign, "two_hand_signs": two_hand_signs}
         if self.path == CUSTOM_MODEL_PATH:
             log_training(result)
         return result
 
     def predict(self, landmarks: np.ndarray) -> Tuple[str, float]:
-        probs = self.model.predict_proba(extract_feature_vector(landmarks).reshape(1, -1))[0]
+        """landmarks: one hand (21, 3) or a packed pair (42, 3) from pack_observations()."""
+        probs = self.model.predict_proba(self.features_for(landmarks).reshape(1, -1))[0]
         i = int(np.argmax(probs))
         return str(self.model.classes_[i]), float(probs[i])
 
@@ -674,9 +825,11 @@ class Recognizer:
         if model is None:
             return "Built-in templates"
         acc = f" ({model.accuracy:.0%} test accuracy)" if model.accuracy is not None else ""
-        return ("Your trained model" if model is self.custom else "Standard model") + acc
+        hands = "" if model.two_hand else " · one hand only, train again for two-hand signs"
+        return ("Your trained model" if model is self.custom else "Standard model") + acc + hands
 
     def classify(self, landmarks: np.ndarray) -> Tuple[str, float]:
+        """landmarks: one hand (21, 3) or both hands packed (42, 3)."""
         model = self.active
         return model.predict(landmarks) if model is not None else classify_rules(landmarks)
 
@@ -760,3 +913,17 @@ def synthesize_hand(curls: List[float], spread: float = 0.0, rotation: float = 0
     return out
 
 
+def synthesize_two_hands(first_curls: List[float], second_curls: List[float], spread: float = 0.2,
+                         gap: float = 0.30, height: float = 0.0, tilt: float = 0.0, scale: float = 0.8,
+                         center: Tuple[float, float] = (0.5, 0.62), noise: float = 0.004,
+                         rng: Optional[np.random.Generator] = None) -> np.ndarray:
+    """Two simulated hands side by side, packed (42, 3). The second hand is a mirror image (the
+    other hand). gap = distance between the wrists; height = how much higher the second hand is;
+    tilt (radians) turns both hands towards each other."""
+    rng = rng or np.random.default_rng()
+    a = synthesize_hand(first_curls, spread, rotation=tilt, scale=scale,
+                        center=(center[0] - gap / 2, center[1]), noise=noise, rng=rng)
+    b = synthesize_hand(second_curls, spread, rotation=tilt, scale=scale,
+                        center=(center[0] - gap / 2, center[1] - height), noise=noise, rng=rng)
+    b[:, 0] = 2 * center[0] - b[:, 0]          # mirror: becomes the other hand, on the right
+    return pack_hands(sorted([a, b], key=lambda lm: float(lm[WRIST][0])))
