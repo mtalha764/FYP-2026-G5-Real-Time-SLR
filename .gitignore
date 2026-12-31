@@ -15,3 +15,8 @@ signers/
 *.diff
 datasets/
 hf_samples.csv
+
+datasets/
+psl_samples.csv
+hf_samples.csv
+__pycache__/

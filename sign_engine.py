@@ -17,6 +17,7 @@ Pieces:
 from __future__ import annotations
 
 import csv
+import glob
 import math
 import json
 import os
@@ -71,7 +72,9 @@ CONTROL_GESTURES = ["SPACE", "DELETE"]  # can be trained in the Train tab
 TRAINABLE_LABELS = STATIC_LETTERS + CONTROL_GESTURES
 NON_TYPING = {"UNKNOWN", "NOTHING", "IDLE"}
 RESERVED_LABELS = NON_TYPING | set(CONTROL_GESTURES)
-_SIGN_NAME_RE = re.compile(r"^[A-Z0-9][A-Z0-9 '\-]{1,23}$")
+_URDU_CHARS = "\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF"
+_SIGN_NAME_RE = re.compile(rf"^[A-Z0-9{_URDU_CHARS}][A-Z0-9{_URDU_CHARS} '\-]{{1,23}}$")   # English or Urdu names
+_URDU_LETTER_RE = re.compile(rf"^[{_URDU_CHARS}]$")
 
 
 def clean_sign_name(name: str) -> str:
@@ -81,10 +84,12 @@ def clean_sign_name(name: str) -> str:
     cleaned = " ".join(str(name).split()).upper()
     if len(cleaned) == 1 and cleaned in LETTERS:
         return cleaned  # an existing letter: fine, just re-record it
+    if _URDU_LETTER_RE.match(cleaned):
+        return cleaned  # a single Urdu letter, e.g. ب
     if cleaned in RESERVED_LABELS:
         raise ValueError(f"\"{cleaned}\" is a reserved name. Please choose another one.")
     if not _SIGN_NAME_RE.match(cleaned):
-        raise ValueError("Use 2–24 characters: English letters, numbers, spaces, ' or -  (for example HELLO or THANK YOU).")
+        raise ValueError("Use 2–24 characters: English or Urdu letters, numbers, spaces, ' or -  (for example HELLO, THANK YOU or شکریہ).")
     return cleaned
 
 # 21-point hand skeleton (MediaPipe numbering)
@@ -465,39 +470,83 @@ def parse_sample_row(row: List[str]) -> Optional[Tuple[str, np.ndarray]]:
 class SampleStore:
     """Training samples: one CSV row per frame.
     One hand:  label + 63 raw landmark values  (same as before two-hand support, so old files still load)
-    Two hands: label + 126 values: the first hand (left of the picture), then the second hand."""
+    Two hands: label + 126 values: the first hand (left of the picture), then the second hand.
 
-    def __init__(self, path: str = SAMPLES_PATH):
+    Your own recordings are in samples.csv. Imported datasets each have their own file in imported/
+    (e.g. imported/psl.csv), so importing again replaces only that dataset and never your recordings.
+    load(), counts() and training read all of them together."""
+
+    HEADER = ["label"] + [f"{a}{i}" for i in range(MAX_HANDS * HAND_POINTS) for a in "xyz"]
+
+    def __init__(self, path: str = SAMPLES_PATH, imported_dir: Optional[str] = None):
         self.path = path
+        self.imported_dir = imported_dir or os.path.join(os.path.dirname(path) or ".", "imported")
         self._lock = threading.Lock()
 
-    def add(self, label: str, landmarks: np.ndarray) -> None:
+    @staticmethod
+    def _row(label: str, landmarks: np.ndarray) -> list:
         first, second = split_hands(landmarks)
         values = first.reshape(-1) if second is None else np.concatenate([first.reshape(-1), second.reshape(-1)])
-        row = [label] + [f"{v:.5f}" for v in values]
+        return [label] + [f"{v:.5f}" for v in values]
+
+    def files(self) -> List[str]:
+        """samples.csv first, then each imported dataset."""
+        extra = sorted(glob.glob(os.path.join(self.imported_dir, "*.csv"))) if os.path.isdir(self.imported_dir) else []
+        return [self.path] + extra
+
+    def add(self, label: str, landmarks: np.ndarray) -> None:
+        row = self._row(label, landmarks)
         with self._lock:
             new = not os.path.exists(self.path)
-            with open(self.path, "a", newline="") as f:
+            with open(self.path, "a", newline="", encoding="utf-8") as f:   # UTF-8: Urdu sign names
                 w = csv.writer(f)
                 if new:
-                    w.writerow(["label"] + [f"{a}{i}" for i in range(MAX_HANDS * HAND_POINTS) for a in "xyz"])
+                    w.writerow(self.HEADER)
                 w.writerow(row)
+
+    def write_import(self, name: str, items) -> str:
+        """Save an imported dataset as imported/<name>.csv, replacing an earlier import of the same name."""
+        os.makedirs(self.imported_dir, exist_ok=True)
+        path = os.path.join(self.imported_dir, f"{name}.csv")
+        with self._lock:
+            with open(path + ".part", "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(self.HEADER)
+                for label, landmarks in items:
+                    w.writerow(self._row(label, landmarks))
+            os.replace(path + ".part", path)
+        return path
+
+    def imports(self) -> Dict[str, int]:
+        """Imported datasets and how many samples each holds."""
+        out = {}
+        for path in self.files()[1:]:
+            with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                out[os.path.splitext(os.path.basename(path))[0]] = max(0, sum(1 for _ in f) - 1)
+        return out
+
+    def remove_import(self, name: str) -> None:
+        path = os.path.join(self.imported_dir, f"{name}.csv")
+        if os.path.exists(path):
+            os.remove(path)
 
     def load(self) -> Tuple[List[str], np.ndarray]:
         """Labels and an (N, 42, 3) array; for one-hand samples rows 21-41 are NaN."""
         labels: List[str] = []
         rows: List[np.ndarray] = []
-        empty = np.zeros((0, MAX_HANDS * HAND_POINTS, 3), np.float32)
-        if not os.path.exists(self.path):
-            return labels, empty
-        with self._lock, open(self.path, newline="") as f:
-            reader = csv.reader(f)
-            next(reader, None)
-            for r in reader:
-                parsed = parse_sample_row(r)
-                if parsed:
-                    labels.append(parsed[0])
-                    rows.append(parsed[1])
+        empty = np.empty((0, MAX_HANDS * HAND_POINTS, 3), np.float32)
+        with self._lock:
+            for path in self.files():
+                if not os.path.exists(path):
+                    continue
+                with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                    reader = csv.reader(f)
+                    next(reader, None)
+                    for r in reader:
+                        parsed = parse_sample_row(r)
+                        if parsed:
+                            labels.append(parsed[0])
+                            rows.append(parsed[1])
         return labels, (np.stack(rows) if rows else empty)
 
     def hand_counts(self) -> Dict[str, Counter]:
@@ -512,17 +561,21 @@ class SampleStore:
         return Counter(self.load()[0])
 
     def delete(self, label: Optional[str] = None) -> None:
-        """Delete one label's samples, or everything when label is None."""
-        if label is None:
-            if os.path.exists(self.path):
-                os.remove(self.path)
-            return
-        labels, lms = self.load()
-        keep = [(l, x) for l, x in zip(labels, lms) if l != label]
-        if os.path.exists(self.path):
-            os.remove(self.path)
-        for l, x in keep:
-            self.add(l, x)
+        """Delete one label's samples (from your recordings and imports), or everything when label is None."""
+        with self._lock:
+            for path in self.files():
+                if not os.path.exists(path):
+                    continue
+                if label is None:
+                    os.remove(path)
+                    continue
+                with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                    rows = list(csv.reader(f))
+                body = [r for r in rows[1:] if r and r[0] != label]
+                with open(path, "w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(rows[0] if rows else self.HEADER)
+                    w.writerows(body)
 
 
 def log_training(result: Dict) -> None:
@@ -633,11 +686,22 @@ class CustomClassifier:
             log_training(result)
         return result
 
-    def predict(self, landmarks: np.ndarray) -> Tuple[str, float]:
-        """landmarks: one hand (21, 3) or a packed pair (42, 3) from pack_observations()."""
+    def predict(self, landmarks: np.ndarray, alphabet: str = "both") -> Tuple[str, float]:
+        """landmarks: one hand (21, 3) or a packed pair (42, 3) from pack_observations().
+        alphabet: "both", "asl" (no PSL signs) or "psl" (only PSL signs, plus SPACE/DELETE)."""
         probs = self.model.predict_proba(self.features_for(landmarks).reshape(1, -1))[0]
+        if alphabet != "both":
+            keep = np.array([sign_allowed(str(c), alphabet) for c in self.model.classes_])
+            if not keep.any():
+                return "UNKNOWN", 0.0
+            probs = np.where(keep, probs, 0.0)
+            probs = probs / max(probs.sum(), 1e-9)
         i = int(np.argmax(probs))
         return str(self.model.classes_[i]), float(probs[i])
+
+    def has_alphabet(self, alphabet: str) -> bool:
+        return self.ready and any(sign_allowed(str(c), alphabet) and c not in RESERVED_LABELS
+                                  for c in self.model.classes_)
 
     def delete(self) -> None:
         if os.path.exists(self.path):
@@ -735,8 +799,10 @@ class SentenceBuilder:
     of the text is capitalised, as is the first letter after each space.
     """
 
-    def __init__(self, meanings: Optional["MeaningStore"] = None):
+    def __init__(self, meanings: Optional["MeaningStore"] = None, urdu_meanings=None):
         self.meanings = meanings
+        self.urdu_meanings = urdu_meanings   # urdu.UrduMeaningStore: your own Urdu text for signs
+        self.language = "en"                  # "ur": signs type Urdu words (see urdu.urdu_for)
         self._text = ""
         self.capitalize_next = True
         self.history: deque = deque(maxlen=200)
@@ -753,7 +819,24 @@ class SentenceBuilder:
         if self._text and not self._text.endswith(" "):
             self._text += " "
 
+    def urdu_text(self, sign: str) -> Optional[str]:
+        """What the sign types in Urdu mode, or None to fall back to the English behaviour."""
+        if self.language != "ur" or sign in RESERVED_LABELS:
+            return None
+        import urdu
+        return urdu.urdu_for(sign, self.urdu_meanings)
+
     def add(self, sign: str) -> None:
+        text = self.urdu_text(sign)
+        if text:
+            if _URDU_LETTER_RE.match(text):     # an Urdu letter joins the word being spelled, like a letter
+                self._text += text
+            else:
+                self._end_word()
+                self._text += text + " "
+            self.capitalize_next = False
+            self.history.append((sign, time.time()))
+            return
         meaning = self.meanings.get(sign) if self.meanings and sign not in RESERVED_LABELS else None
         if meaning:  # the sign has a meaning of its own, e.g. STOP -> "Stop, Ruko, Don't go"
             self._end_word()
@@ -790,6 +873,17 @@ class SentenceBuilder:
         return path
 
 
+def is_psl_label(label: str) -> bool:
+    """PSL signs are named "PSL ..." or written in Urdu."""
+    return label.upper().startswith("PSL ") or bool(re.search(f"[{_URDU_CHARS}]", label))
+
+
+def sign_allowed(label: str, alphabet: str) -> bool:
+    if alphabet == "both" or label in RESERVED_LABELS:
+        return True
+    return is_psl_label(label) == (alphabet == "psl")
+
+
 class Recognizer:
     """Chooses the classifier and smooths results. Order of preference:
     your own trained model, then the standard model shipped with the app, then the
@@ -800,6 +894,7 @@ class Recognizer:
         self.general = CustomClassifier(GENERAL_MODEL_PATH)    # shipped with the app (may be absent)
         self.use_custom = self.custom.ready
         self.use_general = True
+        self.alphabet = "both"      # "asl", "psl" or "both": which signs may be recognised
         self.smoother = PredictionSmoother()
 
     @property
@@ -826,12 +921,27 @@ class Recognizer:
             return "Built-in templates"
         acc = f" ({model.accuracy:.0%} test accuracy)" if model.accuracy is not None else ""
         hands = "" if model.two_hand else " · one hand only, train again for two-hand signs"
-        return ("Your trained model" if model is self.custom else "Standard model") + acc + hands
+        only = {"psl": " · PSL only", "asl": " · ASL only"}.get(self.alphabet, "")
+        return ("Your trained model" if model is self.custom else "Standard model") + acc + hands + only
+
+    @property
+    def alphabet_ready(self) -> bool:
+        """False when the chosen sign language has no signs to recognise (e.g. PSL before any PSL training)."""
+        model = self.active
+        if self.alphabet == "both":
+            return True
+        if model is None:
+            return self.alphabet == "asl"      # the built-in templates are ASL letters
+        return model.has_alphabet(self.alphabet)
 
     def classify(self, landmarks: np.ndarray) -> Tuple[str, float]:
         """landmarks: one hand (21, 3) or both hands packed (42, 3)."""
         model = self.active
-        return model.predict(landmarks) if model is not None else classify_rules(landmarks)
+        if model is not None:
+            return model.predict(landmarks, self.alphabet)
+        if self.alphabet == "psl":
+            return "UNKNOWN", 0.0              # the built-in templates only know ASL letters
+        return classify_rules(landmarks)
 
 
 # ---------------------------------------------------------------------------

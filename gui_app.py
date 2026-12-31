@@ -40,6 +40,8 @@ from PySide6.QtWidgets import (
 )
 
 import sign_engine as se
+import urdu
+import psl_chart
 import database as dbm
 import dashboard as dash
 from database import AuthError, can
@@ -137,6 +139,13 @@ def speak_text(text: str) -> bool:
     text = text.strip()
     if not text:
         return False
+    if urdu.is_urdu(text):
+        def _run_urdu():
+            problem = urdu.speak_urdu(text, load_settings().get("urdu_voice", "ur-PK-UzmaNeural"))
+            if problem and speech_notice is not None:
+                speech_notice(problem)          # a Qt signal: safe to call from this thread
+        _speech_queue.put(_run_urdu)
+        return True
 
     def _run():
         try:
@@ -166,6 +175,7 @@ def speak_text(text: str) -> bool:
 
 
 _speech_queue: "queue.Queue" = None  # set below
+speech_notice: Optional[Callable[[str], None]] = None   # set by MainWindow
 
 
 def _speech_loop() -> None:
@@ -447,6 +457,17 @@ class ChartView(QScrollArea):
             self.label.setPixmap(self.pixmap.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation))
 
 
+def scrollable(page: QWidget) -> QScrollArea:
+    """Put a side tab in a scroll area: on small or scaled screens it scrolls instead of squeezing its
+    controls on top of each other."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(page)
+    return area
+
+
 def big_label(text: str, size: int, color: str = "#f5f5fa") -> QLabel:
     lab = QLabel(text)
     lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -490,10 +511,13 @@ def open_in_explorer(path: str) -> None:
 def fit_big_label(lab: QLabel, text: str, base: int) -> None:
     """Show text in a big label, shrinking the font for long words such as THANK YOU."""
     size = base if len(text) <= 2 else max(22, int(base * 2.2 / len(text)))
-    if lab.property("bigsize") != size:
+    family = urdu.urdu_font_family() if urdu.is_urdu(text) else ""
+    if lab.property("bigsize") != size or lab.property("bigfamily") != family:
         color = lab.property("bigcolor") or "#f5f5fa"
-        lab.setStyleSheet(f"color:{color}; font-size:{size}pt; font-weight:bold; background:transparent;")
+        font = f"font-family:'{family}'; " if family else ""
+        lab.setStyleSheet(f"color:{color}; {font}font-size:{size}pt; font-weight:bold; background:transparent;")
         lab.setProperty("bigsize", size)
+        lab.setProperty("bigfamily", family)
     lab.setText(text)
 
 
@@ -508,6 +532,7 @@ def card() -> QFrame:
 # ---------------------------------------------------------------------------
 class MainWindow(QMainWindow):
     logout_requested = Signal(bool)   # True = signed out automatically after inactivity
+    speech_message = Signal(str)      # problems from the speech thread (e.g. no Urdu voice)
 
     def __init__(self, source=0, demo: bool = False, tracker_factory=None,
                  db: Optional[dbm.Database] = None, user: Optional[dbm.User] = None):
@@ -531,7 +556,13 @@ class MainWindow(QMainWindow):
         self.recognizer = se.Recognizer()
         self.store = se.SampleStore()
         self.meanings = se.MeaningStore()
-        self.sentence = se.SentenceBuilder(self.meanings)
+        self.urdu_meanings = urdu.UrduMeaningStore(os.path.join(se.DATA_DIR, "meanings_ur.json"))
+        self.sentence = se.SentenceBuilder(self.meanings, self.urdu_meanings)
+        self.sentence.language = load_settings().get("output_language", "en")
+        self.recognizer.alphabet = load_settings().get("sign_language", "both")
+        global speech_notice
+        speech_notice = self.speech_message.emit
+        self.speech_message.connect(lambda m: self.statusBar().showMessage(urdu.tr(m), 10000))
         self.worker: Optional[VideoWorker] = None
         self.train_worker: Optional[TrainWorker] = None
         self.tracker_factory = tracker_factory
@@ -633,6 +664,15 @@ class MainWindow(QMainWindow):
         self.training_chk.toggled.connect(self._training_toggled)
         for c in (self.mirror_chk, self.swap_chk, self.points_chk, self.skel_chk, self.training_chk):
             tb.addWidget(c)
+        tb.addSeparator()
+        tb.addWidget(QLabel(" 🌐 "))
+        self.ui_lang_combo = QComboBox()
+        self.ui_lang_combo.addItem("English", "en")
+        self.ui_lang_combo.addItem("اردو", "ur")
+        self.ui_lang_combo.setToolTip("Interface language")
+        self.ui_lang_combo.setCurrentIndex(max(0, self.ui_lang_combo.findData(urdu.LANG)))
+        self.ui_lang_combo.activated.connect(self._ui_language_chosen)
+        tb.addWidget(self.ui_lang_combo)
 
     def _build_account_toolbar(self) -> None:
         self.addToolBarBreak()
@@ -679,10 +719,12 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setMinimumWidth(400)
         self.tabs.setMaximumWidth(520)
-        self.tabs.addTab(self._build_recognize_tab(), "Recognize")
-        self.tabs.addTab(self._build_practice_tab(), "Practice")
-        self.train_tab_index = self.tabs.addTab(self._build_train_tab(), "Train")
+        self.tabs.addTab(scrollable(self._build_recognize_tab()), "Recognize")
+        self.tabs.addTab(scrollable(self._build_practice_tab()), "Practice")
+        self.train_tab_index = self.tabs.addTab(scrollable(self._build_train_tab()), "Train")
         self.tabs.addTab(ChartView(os.path.join(se.ASSETS_DIR, "asl_alphabet.png")), "ASL Chart")
+        self.psl_chart = psl_chart.PslChartView(self.store, self.urdu_meanings)
+        self.tabs.addTab(self.psl_chart, "PSL Chart")
         self.tabs.setTabVisible(self.train_tab_index, self.training_chk.isChecked())
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 1)
@@ -739,6 +781,26 @@ class MainWindow(QMainWindow):
         self.sentence_edit.setFixedHeight(110)
         self.sentence_edit.textChanged.connect(self._sentence_edited)
         lay.addWidget(self.sentence_edit)
+        out_row = QHBoxLayout()
+        out_row.addWidget(QLabel("Output text"))
+        self.out_lang_combo = QComboBox()
+        self.out_lang_combo.addItem("English", "en")
+        self.out_lang_combo.addItem("اردو  (Urdu)", "ur")
+        self.out_lang_combo.setCurrentIndex(max(0, self.out_lang_combo.findData(self.sentence.language)))
+        self.out_lang_combo.activated.connect(self._output_language_chosen)
+        out_row.addWidget(self.out_lang_combo, 1)
+        lay.addLayout(out_row)
+        sl_row = QHBoxLayout()
+        sl_row.addWidget(QLabel("Sign language"))
+        self.sign_lang_combo = QComboBox()
+        self.sign_lang_combo.addItem("ASL + PSL (all signs)", "both")
+        self.sign_lang_combo.addItem("ASL (English letters)", "asl")
+        self.sign_lang_combo.addItem("PSL (Urdu letters)", "psl")
+        self.sign_lang_combo.setCurrentIndex(max(0, self.sign_lang_combo.findData(self.recognizer.alphabet)))
+        self.sign_lang_combo.activated.connect(self._sign_language_chosen)
+        sl_row.addWidget(self.sign_lang_combo, 1)
+        lay.addLayout(sl_row)
+        self._style_sentence_box()
 
         row1, row2 = QHBoxLayout(), QHBoxLayout()
         for text, fn, row in (("␣ Space", lambda: self.add_to_sentence("SPACE"), row1),
@@ -803,6 +865,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(info)
         self.child_banner = QLabel("👶 <b>Child mode</b>: big letters, easy signs and a star for every right answer. "
                                    f"Take a short break every {CHILD_BREAK_MINUTES} minutes.")
+        if urdu.LANG == "ur":
+            self.child_banner.setText(urdu.CHILD_BANNER.format(n=CHILD_BREAK_MINUTES))
         self.child_banner.setWordWrap(True)
         self.child_banner.setStyleSheet(f"background:#2b2416; border:1px solid {ACCENT}; border-radius:8px; padding:8px;")
         self.child_banner.setVisible(False)
@@ -852,6 +916,8 @@ class MainWindow(QMainWindow):
             "Letters stay one-hand: show only one hand when you record or sign them.<br>"
             "<b>Meaning:</b> give the selected sign the words it should type and say, e.g. "
             "<i>Stop, Ruko, Don't go</i>, and press <i>Save meaning</i>.")
+        if urdu.LANG == "ur":
+            help_text.setText(urdu.TRAIN_HELP.format(n=se.CustomClassifier.MIN_PER_LABEL))
         help_text.setWordWrap(True)
         lay.addWidget(help_text)
 
@@ -868,7 +934,7 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         self.train_label_combo = QComboBox()
-        self.train_label_combo.setMinimumWidth(150)
+        self.train_label_combo.setMinimumWidth(110)
         self.train_label_combo.addItems(se.TRAINABLE_LABELS)
         self.train_count_spin = QSpinBox()
         self.train_count_spin.setRange(30, 600)
@@ -879,7 +945,7 @@ class MainWindow(QMainWindow):
         self.record_samples_btn.clicked.connect(self.start_capture)
         row.addWidget(self.train_label_combo)
         row.addWidget(self.train_count_spin)
-        row.addWidget(self.record_samples_btn)
+        row.addWidget(self.record_samples_btn, 1)
         lay.addLayout(row)
         meaning_row = QHBoxLayout()
         self.meaning_edit = QLineEdit()
@@ -891,16 +957,29 @@ class MainWindow(QMainWindow):
         meaning_row.addWidget(self.meaning_edit, 1)
         meaning_row.addWidget(save_meaning_btn)
         lay.addLayout(meaning_row)
+        urdu_row = QHBoxLayout()
+        self.urdu_meaning_edit = QLineEdit()
+        self.urdu_meaning_edit.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.urdu_meaning_edit.setPlaceholderText("Urdu meaning: what this sign types in Urdu, e.g. شکریہ")
+        self.urdu_meaning_edit.setMaxLength(100)
+        self.urdu_meaning_edit.returnPressed.connect(self.save_urdu_meaning)
+        save_urdu_btn = QPushButton("💾 Save Urdu")
+        save_urdu_btn.clicked.connect(self.save_urdu_meaning)
+        urdu_row.addWidget(self.urdu_meaning_edit, 1)
+        urdu_row.addWidget(save_urdu_btn)
+        lay.addLayout(urdu_row)
         self.train_label_combo.currentTextChanged.connect(
-            lambda label: self.meaning_edit.setText(self.meanings.get(label) or ""))
+            lambda label: (self.meaning_edit.setText(self.meanings.get(label) or ""),
+                           self.urdu_meaning_edit.setText(self.urdu_meanings.get(label) or "")))
         self.capture_status = big_label("", 15, ACCENT)
         self.capture_status.setWordWrap(True)
         lay.addWidget(self.capture_status)
         self.capture_bar = QProgressBar()
         lay.addWidget(self.capture_bar)
 
-        self.counts_table = QTableWidget(0, 3)
-        self.counts_table.setHorizontalHeaderLabels(["Sign", "Samples", "Types and says"])
+        self.counts_table = QTableWidget(0, 4)
+        self.counts_table.setProperty("_ur_raw", True)   # signs and meanings are shown as typed
+        self.counts_table.setHorizontalHeaderLabels(["Sign", "Samples", "Types and says", "Urdu"])
         self.counts_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.counts_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.counts_table.verticalHeader().setVisible(False)
@@ -927,6 +1006,11 @@ class MainWindow(QMainWindow):
         row3.addWidget(del_all)
         row3.addWidget(del_model)
         lay.addLayout(row3)
+        import_btn = QPushButton("⬇ Import Data")
+        import_btn.setToolTip("Import a PSL or ASL dataset from Hugging Face (or a folder on this PC)")
+        import_btn.setObjectName("primary")
+        import_btn.clicked.connect(self.import_dataset)
+        lay.addWidget(import_btn)
         open_folder = QPushButton("📂 Open data folder (samples, training history)")
         open_folder.clicked.connect(lambda: open_in_explorer(se.DATA_DIR))
         lay.addWidget(open_folder)
@@ -1037,6 +1121,10 @@ class MainWindow(QMainWindow):
         has_hand = info["hand_count"] > 0
         shown = label if label not in ("IDLE",) else "–"
         text = "?" if shown == "UNKNOWN" else ("·" if shown == "NOTHING" else shown)
+        if shown not in ("–", "UNKNOWN", "NOTHING") and shown not in se.RESERVED_LABELS:
+            ur = self.sentence.urdu_text(shown) or (urdu.urdu_for(shown, self.urdu_meanings)
+                                                    if se.is_psl_label(shown) else None)
+            text = ur or text           # e.g. PSL BAY shows ب
         fit_big_label(self.letter_label, text, 84)
         if not has_hand:
             self.letter_caption.setText("Show a hand sign to the camera")
@@ -1101,14 +1189,71 @@ class MainWindow(QMainWindow):
             if self.capture_left <= 0:
                 self._finish_capture()
 
+    # ---------- languages ----------
+    def _ui_language_chosen(self) -> None:
+        lang = self.ui_lang_combo.currentData()
+        if lang == urdu.LANG:
+            return
+        save_settings(language=lang, output_language=lang)   # Urdu screens type Urdu, English screens English
+        msg = ("Restart the app to change the interface language." if lang == "en"
+               else "انٹرفیس کی زبان بدلنے کے لیے ایپ دوبارہ کھولیں۔")
+        ask = "Restart now?" if lang == "en" else "ابھی دوبارہ کھولیں؟"
+        if QMessageBox.question(self, APP_TITLE, f"{msg}\n\n{ask}") == QMessageBox.StandardButton.Yes:
+            restart_app()
+
+    def _sign_language_chosen(self) -> None:
+        self.recognizer.alphabet = self.sign_lang_combo.currentData()
+        save_settings(sign_language=self.recognizer.alphabet)
+        self.recognizer.smoother.reset()
+        if self.recognizer.alphabet == "psl" and self.sentence.language != "ur":
+            self.out_lang_combo.setCurrentIndex(self.out_lang_combo.findData("ur"))   # PSL letters type Urdu
+            self._output_language_chosen()
+        self._apply_settings()
+        if not self.recognizer.alphabet_ready:
+            message = ("No PSL signs in the model yet. Import the PSL dataset and train (see the Train tab)."
+                       if self.recognizer.alphabet == "psl" else "No ASL signs in the model.")
+            self.statusBar().showMessage(message, 12000)
+            QMessageBox.information(self, APP_TITLE, message)
+
+    def _output_language_chosen(self) -> None:
+        self.sentence.language = self.out_lang_combo.currentData()
+        save_settings(output_language=self.sentence.language)
+        self._style_sentence_box()
+
+    def _style_sentence_box(self) -> None:
+        """Urdu text is written right to left, in an Urdu font."""
+        is_ur = self.sentence.language == "ur"
+        self.sentence_edit.setLayoutDirection(Qt.LayoutDirection.RightToLeft if is_ur else Qt.LayoutDirection.LeftToRight)
+        option = self.sentence_edit.document().defaultTextOption()
+        option.setTextDirection(Qt.LayoutDirection.RightToLeft if is_ur else Qt.LayoutDirection.LeftToRight)
+        option.setAlignment(Qt.AlignmentFlag.AlignRight if is_ur else Qt.AlignmentFlag.AlignLeft)
+        self.sentence_edit.document().setDefaultTextOption(option)
+        family = urdu.urdu_font_family(nastaliq=True) if is_ur else ""
+        self.sentence_edit.setStyleSheet(f"font-family: '{family}'; font-size: 22pt;" if family else "")
+
+    def save_urdu_meaning(self) -> None:
+        label = self.train_label_combo.currentText()
+        if label in se.CONTROL_GESTURES:
+            QMessageBox.information(self, APP_TITLE, f"{label} is a control gesture and can't have a meaning.")
+            return
+        text = self.urdu_meaning_edit.text().strip()
+        self.urdu_meanings.set(label, text)
+        self.refresh_counts()
+        self.capture_status.setText(f"{label} now types in Urdu: {text}" if text else f"{label} types its own name again")
+
     # ---------- sentence ----------
     def add_to_sentence(self, label: str) -> None:
         before = self.sentence.sentence
         self.sentence.add(label)
         self._show_sentence()
         meaning = self.meanings.get(label) if label not in se.RESERVED_LABELS else None
+        ur_text = self.sentence.urdu_text(label)
         if self.autospeak_chk.isChecked():
-            if meaning:
+            if ur_text and not urdu.URDU_RE.fullmatch(ur_text):
+                speak_text(ur_text)  # an Urdu word, e.g. شکریہ (single Urdu letters are spoken with the word)
+            elif ur_text:
+                pass
+            elif meaning:
                 speak_text(meaning.replace("/", ","))  # e.g. "Stop, Ruko, Don't go"
             elif len(label) > 1 and label not in se.RESERVED_LABELS:
                 speak_text(label.lower())  # your own word sign, e.g. HELLO
@@ -1340,7 +1485,7 @@ class MainWindow(QMainWindow):
         for row, label in enumerate(labels):
             n = counts.get(label, 0)
             meaning = self.meanings.get(label)
-            says = meaning or ("(space)" if label == "SPACE" else "(deletes)" if label == "DELETE"
+            says = meaning or (urdu.tr("(space)") if label == "SPACE" else urdu.tr("(deletes)") if label == "DELETE"
                                else label if len(label) == 1 else label.lower())
             two = by_hands.get(label, {}).get(2, 0)
             shown = f"{n}  (both hands)" if two and two == n else f"{n}  ({two} with both hands)" if two else str(n)
@@ -1352,6 +1497,10 @@ class MainWindow(QMainWindow):
             self.counts_table.setItem(row, 0, a)
             self.counts_table.setItem(row, 1, b)
             self.counts_table.setItem(row, 2, c)
+            ur = urdu.urdu_for(label, self.urdu_meanings) if label not in se.RESERVED_LABELS else None
+            d = QTableWidgetItem(ur or "–")
+            d.setForeground(QColor(ACCENT) if self.urdu_meanings.get(label) else QColor("#8a8a99"))
+            self.counts_table.setItem(row, 3, d)
         ready = sum(1 for l in labels if counts.get(l, 0) >= se.CustomClassifier.MIN_PER_LABEL)
         self.train_result.setText(
             f"{ready} sign(s) have enough samples."
@@ -1359,6 +1508,22 @@ class MainWindow(QMainWindow):
                f"{len(self.recognizer.custom.labels)} signs." if self.recognizer.custom.ready else
                (" Your saved model is from an older version: press Train model again." if self.recognizer.custom.needs_retrain
                 else " No trained model yet.")))
+
+    def import_dataset(self) -> None:
+        import dataset_import
+        dlg = dataset_import.DatasetImportDialog(self.store, self)
+        dlg.exec()
+        info = dlg.result_info
+        if not info:
+            return
+        self.refresh_counts()
+        self.psl_chart.rebuild()
+        if info.get("removed"):
+            self.statusBar().showMessage(f"Removed imported dataset {info['removed']}. Train the model again.", 10000)
+            return
+        self.statusBar().showMessage(f"Imported {info['samples']} samples of {info['signs']} signs", 10000)
+        if info.get("train"):
+            self.train_model()
 
     def train_model(self) -> None:
         if self.train_worker is not None:
@@ -1428,7 +1593,7 @@ class MainWindow(QMainWindow):
         current = self.patient_combo.currentData()
         self.patient_combo.blockSignals(True)
         self.patient_combo.clear()
-        self.patient_combo.addItem("— choose a patient —", None)
+        self.patient_combo.addItem(urdu.tr("— choose a patient —"), None)
         for p in self.db.clinic.list_patients(self.user):
             self.patient_combo.addItem(f"{p['name']}  ({'Child' if p['age_group'] == 'child' else 'Adult'})", p["id"])
         idx = self.patient_combo.findData(current)
@@ -1602,6 +1767,14 @@ def make_app(argv=None) -> QApplication:
     return app
 
 
+def restart_app() -> None:
+    """Start a fresh copy of the app (used after changing the interface language), then quit."""
+    from PySide6.QtCore import QProcess
+    args = sys.argv[1:] if getattr(sys, "frozen", False) else [os.path.abspath(sys.argv[0])] + sys.argv[1:]
+    QProcess.startDetached(sys.executable, args)
+    QApplication.quit()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--source", default="0", help="camera index (0, 1, ...) or a video file path")
@@ -1622,6 +1795,7 @@ def main() -> None:
         return
     source = int(args.source) if args.source.isdigit() else args.source
     app = make_app()
+    urdu.install(app, load_settings().get("language", "en"))   # English or اردو interface
     app.setQuitOnLastWindowClosed(False)   # signing out closes the window, then the sign-in screen comes back
     db = dbm.Database()
     db.clinic.close_open_sessions()        # in case the PC lost power during a session

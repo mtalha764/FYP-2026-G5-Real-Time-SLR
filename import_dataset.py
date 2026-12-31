@@ -116,7 +116,7 @@ def import_images(root: str, store: SampleStore, max_per_sign: int, flip: bool, 
 
 def import_csv(path: str, store: SampleStore, max_per_sign: int) -> Counter:
     added = Counter()
-    with open(path, newline="") as f:
+    with open(path, newline="", encoding="utf-8", errors="replace") as f:
         reader = csv.reader(f)
         next(reader, None)
         for row in reader:
